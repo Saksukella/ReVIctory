@@ -324,6 +324,200 @@ mod wide_refresh_tests {
     }
 }
 
+/// 64 KiB bucket shift matching `K64` alias granularity in `crate::inplace`.
+const RANGE_BUCKET_SHIFT: u32 = 16;
+/// Maximum number of 64 KiB buckets an indexed entry may span before being
+/// tracked in the overflow `large` list (64 * 64 KiB = 4 MiB).
+const MAX_ENTRY_BUCKETS: usize = 64;
+/// Maximum total buckets a query probes before falling back to a direct scan
+/// (128 * 64 KiB = 8 MiB).
+const MAX_QUERY_BUCKETS: usize = 128;
+
+const NO_NODE: u32 = u32::MAX;
+
+/// Compact 64 KiB page-bucket index over `[from, to)` ranges keyed by `usize`.
+///
+/// Uses a flat node arena + intrusive singly-linked lists per bucket so
+/// inserting entries never allocates per-bucket `Vec`s. Removals are lazy:
+/// callers verify candidates against the authoritative table (`self.ahead` or
+/// `self.refreshes`) and compact when stale nodes accumulate.
+#[derive(Default)]
+pub(super) struct RangeIndex {
+    buckets: ByCopy<u32>,
+    nodes: Vec<(usize, u32)>,
+    large: Vec<usize>,
+    large_set: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+}
+
+impl RangeIndex {
+    #[inline]
+    fn bucket_span(from: usize, to: usize) -> Option<(usize, usize)> {
+        if from < to {
+            let b0 = from >> RANGE_BUCKET_SHIFT;
+            let b1 = (to - 1) >> RANGE_BUCKET_SHIFT;
+            if b1 - b0 < MAX_ENTRY_BUCKETS {
+                Some((b0, b1))
+            } else {
+                None
+            }
+        } else if from == to {
+            let b = from >> RANGE_BUCKET_SHIFT;
+            Some((b, b))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert_large(&mut self, key: usize) {
+        if self.large_set.insert(key) {
+            self.large.push(key);
+        }
+    }
+
+    #[inline]
+    fn link(&mut self, bucket: usize, key: usize) {
+        let Ok(idx) = u32::try_from(self.nodes.len()) else {
+            self.insert_large(key);
+            return;
+        };
+        if idx == NO_NODE {
+            self.insert_large(key);
+            return;
+        }
+        let prev = self.buckets.insert(bucket, idx).unwrap_or(NO_NODE);
+        self.nodes.push((key, prev));
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, key: usize, from: usize, to: usize) {
+        if self.large_set.contains(&key) {
+            return;
+        }
+        match Self::bucket_span(from, to) {
+            Some((b0, b1)) => {
+                for b in b0..=b1 {
+                    self.link(b, key);
+                }
+            }
+            None => self.insert_large(key),
+        }
+    }
+
+    #[inline]
+    pub(super) fn expand(&mut self, key: usize, old_from: usize, old_to: usize, new_from: usize, new_to: usize) {
+        if (new_from == old_from && new_to == old_to) || self.large_set.contains(&key) {
+            return;
+        }
+        match (Self::bucket_span(old_from, old_to), Self::bucket_span(new_from, new_to)) {
+            (Some((ob0, ob1)), Some((nb0, nb1))) => {
+                if nb0 == ob0 && nb1 == ob1 {
+                    return;
+                }
+                for b in nb0..ob0 {
+                    self.link(b, key);
+                }
+                for b in (ob1 + 1)..=nb1 {
+                    self.link(b, key);
+                }
+            }
+            (_, None) => self.insert_large(key),
+            (None, Some(_)) => {}
+        }
+    }
+
+    /// Collects candidate keys that may overlap `[dst, end)` or any 64 KiB
+    /// alias page in `aliases`. Returns `false` if the query is wider than
+    /// `MAX_QUERY_BUCKETS` and the caller should fall back to a direct scan.
+    pub(super) fn query_into(&self, dst: usize, end: usize, aliases: &[usize], out: &mut Vec<usize>) -> bool {
+        const K64: usize = 64 * 1024;
+        out.clear();
+        if self.nodes.is_empty() && self.large.is_empty() {
+            return true;
+        }
+        let main_span = if dst < end {
+            let b0 = dst >> RANGE_BUCKET_SHIFT;
+            let b1 = (end - 1) >> RANGE_BUCKET_SHIFT;
+            let count = (b1 - b0).saturating_add(1);
+            if count > MAX_QUERY_BUCKETS {
+                return false;
+            }
+            Some((b0, b1, count))
+        } else {
+            None
+        };
+        let main_count = main_span.map_or(0, |(_, _, c)| c);
+        if main_count.saturating_add(aliases.len().saturating_mul(2)) > MAX_QUERY_BUCKETS {
+            return false;
+        }
+        out.extend_from_slice(&self.large);
+        if let Some((b0, b1, _)) = main_span {
+            for b in b0..=b1 {
+                self.push_bucket(b, out);
+            }
+        }
+        for &other in aliases {
+            let other_end = other.saturating_add(K64);
+            if other < other_end {
+                let ab0 = other >> RANGE_BUCKET_SHIFT;
+                let ab1 = (other_end - 1) >> RANGE_BUCKET_SHIFT;
+                for b in ab0..=ab1 {
+                    self.push_bucket(b, out);
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn push_bucket(&self, bucket: usize, out: &mut Vec<usize>) {
+        let Some(&head) = self.buckets.get(&bucket) else {
+            return;
+        };
+        let mut cur = head;
+        while cur != NO_NODE {
+            let (key, next) = self.nodes[cur as usize];
+            out.push(key);
+            cur = next;
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.buckets.clear();
+        self.nodes.clear();
+        self.large.clear();
+        self.large_set.clear();
+    }
+
+    pub(super) fn maybe_compact(&mut self, live_count: usize, entries: impl Iterator<Item = (usize, usize, usize)>) {
+        if live_count == 0 {
+            self.clear();
+            return;
+        }
+        if self.nodes.len() > 256 && self.nodes.len() > live_count.saturating_mul(8) {
+            self.clear();
+            for (key, from, to) in entries {
+                self.insert(key, from, to);
+            }
+        }
+    }
+}
+
+#[inline]
+fn range_overlaps_any(from: usize, to: usize, dst: usize, end: usize, aliases: &[usize]) -> bool {
+    const K64: usize = 64 * 1024;
+    if from < end && dst < to {
+        return true;
+    }
+    for &other in aliases {
+        let other_end = other.saturating_add(K64);
+        if from < other_end && other < to {
+            return true;
+        }
+    }
+    false
+}
+
 /// A submission's refreshes not done yet, merged per buffer copy into the
 /// range that covers them: done before a step that writes title memory or
 /// gives a range to shaders, and before the lists run.
@@ -340,6 +534,9 @@ pub(super) struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     pub(super) index: ByCopy<usize>,
+    /// 64 KiB page-bucket index over `refreshes` for O(pages + hits) invalidation
+    /// in [`Batch::title_written_range`].
+    refreshes_index: RangeIndex,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
     pub(super) textures: std::collections::HashSet<usize>,
@@ -356,6 +553,15 @@ pub(super) struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     pub(super) ahead: ByCopy<(usize, usize)>,
+    /// 64 KiB page-bucket index over `ahead` for O(pages + hits) invalidation
+    /// in [`Batch::title_written_range`].
+    ahead_index: RangeIndex,
+    /// Reusable scratch buffers for [`Batch::title_written_range`] to avoid
+    /// per-call heap allocations across thousands of copies per frame.
+    scratch_alias_pages: Vec<(usize, usize, usize)>,
+    scratch_alias_others: Vec<usize>,
+    scratch_candidates: Vec<usize>,
+    scratch_hit: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     pub(super) front: bool,
@@ -506,6 +712,359 @@ mod written_spans_tests {
     }
 }
 
+#[cfg(test)]
+mod range_index_tests {
+    use super::{Batch, ByCopy, RangeIndex, range_overlaps_any};
+
+    const K64: usize = 64 * 1024;
+
+    #[derive(Default)]
+    struct LinearOracle {
+        refreshes: Vec<(usize, usize, usize)>,
+        index: ByCopy<usize>,
+        ahead: ByCopy<(usize, usize)>,
+    }
+
+    impl LinearOracle {
+        fn add_refresh(&mut self, key: usize, from: usize, len: usize) {
+            let end = from.saturating_add(len);
+            if self.ahead.get(&key).is_some_and(|&(a, b)| a <= from && end <= b) {
+                return;
+            }
+            match self.index.get(&key) {
+                Some(&at) => {
+                    let r = &mut self.refreshes[at];
+                    (r.1, r.2) = (r.1.min(from), r.2.max(end));
+                }
+                None => {
+                    self.index.insert(key, self.refreshes.len());
+                    self.refreshes.push((key, from, end));
+                }
+            }
+        }
+
+        fn insert_ahead(&mut self, key: usize, from: usize, to: usize) {
+            self.ahead.insert(key, (from, to));
+        }
+
+        fn flush_one(&mut self, key: usize, front: bool) {
+            if !front {
+                self.ahead.remove(&key);
+            }
+            let Some(at) = self.index.remove(&key) else {
+                return;
+            };
+            self.refreshes.swap_remove(at);
+            if let Some(moved) = self.refreshes.get(at) {
+                self.index.insert(moved.0, at);
+            }
+        }
+
+        fn title_written(&mut self, dst: usize, len: usize, aliases: &[usize]) -> Vec<(usize, usize, usize)> {
+            if len == 0 {
+                return Vec::new();
+            }
+            let end = dst.saturating_add(len);
+            let mut hit = Vec::new();
+            let mut i = 0;
+            while i < self.refreshes.len() {
+                let (_, from, to) = self.refreshes[i];
+                if range_overlaps_any(from, to, dst, end, aliases) {
+                    let entry = self.refreshes.swap_remove(i);
+                    self.index.remove(&entry.0);
+                    if let Some(moved) = self.refreshes.get(i) {
+                        self.index.insert(moved.0, i);
+                    }
+                    hit.push(entry);
+                } else {
+                    i += 1;
+                }
+            }
+            self.ahead.retain(|_, &mut (from, to)| !range_overlaps_any(from, to, dst, end, aliases));
+            hit
+        }
+
+        fn flush(&mut self) {
+            self.index.clear();
+            self.refreshes.clear();
+        }
+    }
+
+    #[derive(Default)]
+    struct IndexedModel {
+        refreshes: Vec<(usize, usize, usize)>,
+        index: ByCopy<usize>,
+        refreshes_index: RangeIndex,
+        ahead: ByCopy<(usize, usize)>,
+        ahead_index: RangeIndex,
+        scratch_candidates: Vec<usize>,
+    }
+
+    impl IndexedModel {
+        fn add_refresh(&mut self, key: usize, from: usize, len: usize) {
+            let end = from.saturating_add(len);
+            if self.ahead.get(&key).is_some_and(|&(a, b)| a <= from && end <= b) {
+                return;
+            }
+            match self.index.get(&key) {
+                Some(&at) => {
+                    let r = &mut self.refreshes[at];
+                    let (old_from, old_to) = (r.1, r.2);
+                    (r.1, r.2) = (r.1.min(from), r.2.max(end));
+                    self.refreshes_index.expand(key, old_from, old_to, r.1, r.2);
+                }
+                None => {
+                    self.index.insert(key, self.refreshes.len());
+                    self.refreshes.push((key, from, end));
+                    self.refreshes_index.insert(key, from, end);
+                }
+            }
+        }
+
+        fn insert_ahead(&mut self, key: usize, from: usize, to: usize) {
+            self.ahead.insert(key, (from, to));
+            self.ahead_index.insert(key, from, to);
+        }
+
+        fn flush_one(&mut self, key: usize, front: bool) {
+            if !front && self.ahead.remove(&key).is_some() && self.ahead.is_empty() {
+                self.ahead_index.clear();
+            }
+            let Some(at) = self.index.remove(&key) else {
+                return;
+            };
+            self.refreshes.swap_remove(at);
+            if let Some(moved) = self.refreshes.get(at) {
+                self.index.insert(moved.0, at);
+            } else if self.refreshes.is_empty() {
+                self.refreshes_index.clear();
+            }
+        }
+
+        fn title_written(&mut self, dst: usize, len: usize, aliases: &[usize]) -> Vec<(usize, usize, usize)> {
+            if len == 0 || (self.refreshes.is_empty() && self.ahead.is_empty()) {
+                return Vec::new();
+            }
+            let end = dst.saturating_add(len);
+            let mut hit = Vec::new();
+            if !self.refreshes.is_empty() {
+                let used = self.refreshes_index.query_into(dst, end, aliases, &mut self.scratch_candidates);
+                if used {
+                    for i in 0..self.scratch_candidates.len() {
+                        let key = self.scratch_candidates[i];
+                        let Some(&at) = self.index.get(&key) else {
+                            continue;
+                        };
+                        let (_, from, to) = self.refreshes[at];
+                        if range_overlaps_any(from, to, dst, end, aliases) {
+                            let entry = self.refreshes.swap_remove(at);
+                            self.index.remove(&key);
+                            if let Some(moved) = self.refreshes.get(at) {
+                                self.index.insert(moved.0, at);
+                            }
+                            hit.push(entry);
+                        }
+                    }
+                } else {
+                    let mut i = 0;
+                    while i < self.refreshes.len() {
+                        let (_, from, to) = self.refreshes[i];
+                        if range_overlaps_any(from, to, dst, end, aliases) {
+                            let entry = self.refreshes.swap_remove(i);
+                            self.index.remove(&entry.0);
+                            if let Some(moved) = self.refreshes.get(i) {
+                                self.index.insert(moved.0, i);
+                            }
+                            hit.push(entry);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                if !hit.is_empty() {
+                    self.refreshes_index.maybe_compact(
+                        self.refreshes.len(),
+                        self.refreshes.iter().copied(),
+                    );
+                }
+            }
+            if !self.ahead.is_empty() {
+                let used = self.ahead_index.query_into(dst, end, aliases, &mut self.scratch_candidates);
+                let mut removed = false;
+                if used {
+                    for i in 0..self.scratch_candidates.len() {
+                        let key = self.scratch_candidates[i];
+                        if let Some(&(from, to)) = self.ahead.get(&key)
+                            && range_overlaps_any(from, to, dst, end, aliases)
+                        {
+                            self.ahead.remove(&key);
+                            removed = true;
+                        }
+                    }
+                } else {
+                    let before = self.ahead.len();
+                    self.ahead.retain(|_, &mut (from, to)| !range_overlaps_any(from, to, dst, end, aliases));
+                    removed = self.ahead.len() != before;
+                }
+                if removed {
+                    self.ahead_index.maybe_compact(
+                        self.ahead.len(),
+                        self.ahead.iter().map(|(&k, &(f, t))| (k, f, t)),
+                    );
+                }
+            }
+            hit
+        }
+
+        fn flush(&mut self) {
+            self.index.clear();
+            self.refreshes.clear();
+            self.refreshes_index.clear();
+        }
+
+        fn assert_consistent(&self, oracle: &LinearOracle) {
+            assert_eq!(self.index.len(), self.refreshes.len());
+            for (i, &(key, _, _)) in self.refreshes.iter().enumerate() {
+                assert_eq!(self.index.get(&key), Some(&i));
+            }
+            let mut got_refreshes = self.refreshes.clone();
+            let mut want_refreshes = oracle.refreshes.clone();
+            got_refreshes.sort_unstable();
+            want_refreshes.sort_unstable();
+            assert_eq!(got_refreshes, want_refreshes);
+
+            let mut got_ahead: Vec<_> = self.ahead.iter().map(|(&k, &v)| (k, v)).collect();
+            let mut want_ahead: Vec<_> = oracle.ahead.iter().map(|(&k, &v)| (k, v)).collect();
+            got_ahead.sort_unstable();
+            want_ahead.sort_unstable();
+            assert_eq!(got_ahead, want_ahead);
+        }
+    }
+
+    #[test]
+    fn oracle_random_refreshes_and_ahead_match_linear_invalidation() {
+        let mut seed = 0x517c_c1b7_2722_0a95_u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let rand_range = |next: &mut dyn FnMut(usize) -> usize| -> (usize, usize) {
+            let base = (next(128) * K64) + next(K64);
+            let len = match next(10) {
+                0 => 0,                             // zero-length edge
+                1..=5 => 1 + next(4096),            // small sub-page
+                6..=8 => 1 + next(4 * K64),         // multi-page
+                _ => (65 + next(32)) * K64,         // large (> MAX_ENTRY_BUCKETS)
+            };
+            (base, len)
+        };
+
+        for trial in 0..250 {
+            let mut oracle = LinearOracle::default();
+            let mut indexed = IndexedModel::default();
+            let num_keys = 8 + next(40);
+            let front = next(2) == 0;
+            for step in 0..80 {
+                match next(10) {
+                    0..=3 => {
+                        let key = 0x1000 * (1 + next(num_keys));
+                        let (from, len) = rand_range(&mut next);
+                        oracle.add_refresh(key, from, len);
+                        indexed.add_refresh(key, from, len);
+                    }
+                    4..=5 => {
+                        let key = 0x1000 * (1 + next(num_keys));
+                        let (from, len) = rand_range(&mut next);
+                        let to = from.saturating_add(len);
+                        oracle.insert_ahead(key, from, to);
+                        indexed.insert_ahead(key, from, to);
+                    }
+                    6 => {
+                        let key = 0x1000 * (1 + next(num_keys));
+                        oracle.flush_one(key, front);
+                        indexed.flush_one(key, front);
+                    }
+                    7..=8 => {
+                        let (dst, len) = if next(16) == 0 {
+                            // Wide query (> MAX_QUERY_BUCKETS) to test fallback path
+                            (next(32) * K64, (130 + next(32)) * K64)
+                        } else if next(32) == 0 {
+                            // Saturating near usize::MAX
+                            (usize::MAX - next(128), 1 + next(256))
+                        } else {
+                            rand_range(&mut next)
+                        };
+                        let alias_count = next(4);
+                        let mut aliases = Vec::with_capacity(alias_count);
+                        for _ in 0..alias_count {
+                            aliases.push(next(128) * K64);
+                        }
+                        let mut want_hit = oracle.title_written(dst, len, &aliases);
+                        let mut got_hit = indexed.title_written(dst, len, &aliases);
+                        want_hit.sort_unstable();
+                        got_hit.sort_unstable();
+                        assert_eq!(got_hit, want_hit, "trial {trial} step {step} dst={dst:#x} len={len:#x} aliases={aliases:?}");
+                    }
+                    _ => {
+                        oracle.flush();
+                        indexed.flush();
+                    }
+                }
+                indexed.assert_consistent(&oracle);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_title_written_range_edge_cases_and_exact_boundaries() {
+        let mut batch = Batch::default();
+        // Insert exact boundary entries into ahead + ahead_index.
+        let entries = [
+            (1usize, 0x1_0000usize, 0x1_1000usize),
+            (2, 0x1_1000, 0x1_2000),
+            (3, 0x2_0000, 0x2_0000), // zero-length entry at 0x2_0000
+            (4, 0x5_0000, 0x50_0000), // > 4 MiB (large overflow)
+        ];
+        for (k, from, to) in entries {
+            batch.ahead.insert(k, (from, to));
+            batch.ahead_index.insert(k, from, to);
+        }
+
+        // len == 0: marks title_wrote_since_turn and clears textures, invalidates nothing.
+        let tex = std::sync::Arc::new(1u8);
+        assert!(batch.texture_due(&tex));
+        batch.title_written_range(0x1_0500, 0);
+        assert!(batch.title_wrote_since_turn);
+        assert!(batch.texture_due(&tex));
+        assert_eq!(batch.ahead.len(), 4);
+
+        // Touching right/left boundaries must NOT invalidate non-overlapping [from, to).
+        batch.title_written_range(0x0_F000, 0x1000); // [0x0_F000, 0x1_0000) touches key 1's start
+        batch.title_written_range(0x1_2000, 0x1000); // [0x1_2000, 0x1_3000) touches key 2's end
+        assert_eq!(batch.ahead.len(), 4);
+
+        // Write strictly straddling zero-length entry (3) invalidates it (from < end && dst < to).
+        batch.title_written_range(0x1_F000, 0x2000); // [0x1_F000, 0x2_1000)
+        assert!(!batch.ahead.contains_key(&3));
+        assert_eq!(batch.ahead.len(), 3);
+
+        // Write overlapping key 1 only leaves key 2 and key 4 intact.
+        batch.title_written_range(0x1_0800, 0x800); // [0x1_0800, 0x1_1000)
+        assert!(!batch.ahead.contains_key(&1));
+        assert!(batch.ahead.contains_key(&2));
+        assert!(batch.ahead.contains_key(&4));
+
+        // Write overlapping large overflow entry (4) invalidates it.
+        batch.title_written_range(0x30_0000, 64);
+        assert!(!batch.ahead.contains_key(&4));
+        assert!(batch.ahead.contains_key(&2));
+
+        // Saturating near usize::MAX must not panic or invalidate key 2.
+        batch.title_written_range(usize::MAX - 16, 64);
+        assert!(batch.ahead.contains_key(&2));
+    }
+}
+
 /// Whether the fills of a submission's upload memory are done together on
 /// several threads (`VICTORY_WIDE_FILLS=0`: one after the other, where the
 /// lists name them).
@@ -544,11 +1103,14 @@ impl Batch {
         match self.index.get(&key) {
             Some(&at) => {
                 let r = &mut self.refreshes[at];
+                let (old_from, old_to) = (r.1, r.2);
                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                self.refreshes_index.expand(key, old_from, old_to, r.1, r.2);
             }
             None => {
                 self.index.insert(key, self.refreshes.len());
                 self.refreshes.push((shadow.clone(), address, end));
+                self.refreshes_index.insert(key, address, end);
             }
         }
     }
@@ -558,16 +1120,19 @@ impl Batch {
     pub(super) fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
-        if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if !self.front && self.ahead.remove(&key).is_some() && self.ahead.is_empty() {
+            self.ahead_index.clear();
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let Some(at) = self.index.remove(&key) else {
             return;
         };
         let (shadow, from, to) = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
+        } else if self.refreshes.is_empty() {
+            self.refreshes_index.clear();
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -608,51 +1173,73 @@ impl Batch {
     /// submission's `ahead` table and forcing thousands of unrelated no-op
     /// refreshes.
     pub(super) fn title_written_range(&mut self, dst: usize, len: usize) {
-        const K64: usize = 64 * 1024;
         self.textures.clear();
         self.title_wrote_since_turn = true;
         if len == 0 {
             return;
         }
+        if self.refreshes.is_empty() && self.ahead.is_empty() {
+            return;
+        }
         let end = dst.saturating_add(len);
         // Gather physical aliases (if any) of 64 KiB pages touched by [dst, end).
-        let mut alias_pages = Vec::new();
-        let mut alias_others = Vec::new();
-        crate::inplace::shown_elsewhere_into(dst, end, |_| true, &mut alias_pages, &mut alias_others);
-        let overlaps_any = |from: usize, to: usize| -> bool {
-            if from < end && dst < to {
-                return true;
-            }
-            for &other in &alias_others {
-                let other_end = other.saturating_add(K64);
-                if from < other_end && other < to {
-                    return true;
-                }
-            }
-            false
-        };
+        crate::inplace::shown_elsewhere_into(
+            dst,
+            end,
+            |_| true,
+            &mut self.scratch_alias_pages,
+            &mut self.scratch_alias_others,
+        );
         // Flush only pending refreshes overlapping the written range or its aliases.
         if !self.refreshes.is_empty() {
-            let mut hit = Vec::new();
-            let mut i = 0;
-            while i < self.refreshes.len() {
-                let (_, from, to) = &self.refreshes[i];
-                if overlaps_any(*from, *to) {
-                    let entry = self.refreshes.swap_remove(i);
-                    self.index.remove(&(std::sync::Arc::as_ptr(&entry.0) as usize));
-                    if let Some(moved) = self.refreshes.get(i) {
-                        self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, i);
+            self.scratch_hit.clear();
+            let used_index = self.refreshes_index.query_into(
+                dst,
+                end,
+                &self.scratch_alias_others,
+                &mut self.scratch_candidates,
+            );
+            if used_index {
+                for i in 0..self.scratch_candidates.len() {
+                    let key = self.scratch_candidates[i];
+                    let Some(&at) = self.index.get(&key) else {
+                        continue;
+                    };
+                    let (_, from, to) = self.refreshes[at];
+                    if range_overlaps_any(from, to, dst, end, &self.scratch_alias_others) {
+                        let entry = self.refreshes.swap_remove(at);
+                        self.index.remove(&key);
+                        if let Some(moved) = self.refreshes.get(at) {
+                            self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
+                        }
+                        self.scratch_hit.push(entry);
                     }
-                    hit.push(entry);
-                } else {
-                    i += 1;
+                }
+            } else {
+                let mut i = 0;
+                while i < self.refreshes.len() {
+                    let (_, from, to) = self.refreshes[i];
+                    if range_overlaps_any(from, to, dst, end, &self.scratch_alias_others) {
+                        let entry = self.refreshes.swap_remove(i);
+                        self.index.remove(&(std::sync::Arc::as_ptr(&entry.0) as usize));
+                        if let Some(moved) = self.refreshes.get(i) {
+                            self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, i);
+                        }
+                        self.scratch_hit.push(entry);
+                    } else {
+                        i += 1;
+                    }
                 }
             }
-            if !hit.is_empty() {
+            if !self.scratch_hit.is_empty() {
+                self.refreshes_index.maybe_compact(
+                    self.refreshes.len(),
+                    self.refreshes.iter().map(|(s, f, t)| (std::sync::Arc::as_ptr(s) as usize, *f, *t)),
+                );
                 #[cfg(feature = "diagnostics")]
                 let started = std::time::Instant::now();
-                let count = hit.len() as u64;
-                for (shadow, from, to) in hit {
+                let count = self.scratch_hit.len() as u64;
+                for (shadow, from, to) in self.scratch_hit.drain(..) {
                     if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
                         Self::update(&shadow, from, to);
                     }
@@ -668,7 +1255,37 @@ impl Batch {
             }
         }
         // Invalidate only `ahead` entries that overlap the written range or its aliases.
-        self.ahead.retain(|_, &mut (from, to)| !overlaps_any(from, to));
+        if !self.ahead.is_empty() {
+            let used_index = self.ahead_index.query_into(
+                dst,
+                end,
+                &self.scratch_alias_others,
+                &mut self.scratch_candidates,
+            );
+            let mut removed = false;
+            if used_index {
+                for i in 0..self.scratch_candidates.len() {
+                    let key = self.scratch_candidates[i];
+                    if let Some(&(from, to)) = self.ahead.get(&key)
+                        && range_overlaps_any(from, to, dst, end, &self.scratch_alias_others)
+                    {
+                        self.ahead.remove(&key);
+                        removed = true;
+                    }
+                }
+            } else {
+                let before = self.ahead.len();
+                let aliases = &self.scratch_alias_others;
+                self.ahead.retain(|_, &mut (from, to)| !range_overlaps_any(from, to, dst, end, aliases));
+                removed = self.ahead.len() != before;
+            }
+            if removed {
+                self.ahead_index.maybe_compact(
+                    self.ahead.len(),
+                    self.ahead.iter().map(|(&k, &(f, t))| (k, f, t)),
+                );
+            }
+        }
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -740,8 +1357,9 @@ impl Batch {
         }
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
+        let mut part_cursor = PartCursor::new(parts);
         for (n, list) in runs.iter().enumerate() {
-            if parts.contains(&n) {
+            if part_cursor.contains_next(n) {
                 touches.push(Touch::Part);
             }
             let mut last = 0;
@@ -786,7 +1404,9 @@ impl Batch {
         planning.end();
         self.front = true;
         for (shadow, from, to) in &spans {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            self.ahead.insert(key, (*from, *to));
+            self.ahead_index.insert(key, *from, *to);
         }
         let mut spans = spans;
         // Lock-free fast-filter BEFORE ask_ahead, sorting, or
@@ -886,7 +1506,9 @@ impl Batch {
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
         for (shadow, from, to) in &due {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            self.ahead.insert(key, (*from, *to));
+            self.ahead_index.insert(key, *from, *to);
         }
         #[cfg(feature = "diagnostics")]
         SPLIT[16].fetch_add(planning.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -963,6 +1585,7 @@ impl Batch {
     pub(super) fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        self.refreshes_index.clear();
         if self.refreshes.is_empty() {
             return;
         }

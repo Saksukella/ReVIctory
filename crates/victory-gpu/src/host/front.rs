@@ -378,13 +378,56 @@ pub(super) fn list_front(steps: &[Step], textures: bool) -> ListFront {
     }
 }
 
+/// O(1)-amortized membership cursor over `parts` when sorted (the normal case),
+/// falling back to linear search if a caller passes unsorted indices.
+pub(super) struct PartCursor<'a> {
+    parts: &'a [usize],
+    idx: usize,
+    sorted: bool,
+}
+
+impl<'a> PartCursor<'a> {
+    #[inline]
+    pub(super) fn new(parts: &'a [usize]) -> Self {
+        let sorted = parts.windows(2).all(|w| w[0] <= w[1]);
+        Self { parts, idx: 0, sorted }
+    }
+
+    #[inline]
+    pub(super) fn contains_next(&mut self, n: usize) -> bool {
+        if self.parts.is_empty() {
+            return false;
+        }
+        if !self.sorted {
+            return self.parts.contains(&n);
+        }
+        while self.idx < self.parts.len() && self.parts[self.idx] < n {
+            self.idx += 1;
+        }
+        if self.parts.get(self.idx) == Some(&n) {
+            while self.parts.get(self.idx) == Some(&n) {
+                self.idx += 1;
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Per copy the span of everything `fronts` refresh, in the order of the
 /// copies' first refreshes: what going over all the lists' steps found
 /// before (the asking's ranges, the copies under flights' writes).
 pub(super) fn join_whole(fronts: &[ListFront]) -> Vec<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    let most = fronts.iter().map(|f| f.whole.len()).sum();
-    let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(most, Default::default());
-    let mut out: Vec<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::with_capacity(most);
+    if fronts.is_empty() {
+        return Vec::new();
+    }
+    if fronts.len() == 1 {
+        return fronts[0].whole.iter().map(|(shadow, from, to)| (shadow, *from, *to)).collect();
+    }
+    let room = fronts.iter().map(|f| f.whole.len()).max().unwrap_or(0);
+    let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(room, Default::default());
+    let mut out: Vec<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::with_capacity(room);
     for front in fronts {
         for (shadow, from, to) in &front.whole {
             match at.entry(std::sync::Arc::as_ptr(shadow) as usize) {
@@ -421,9 +464,11 @@ pub(super) fn steps_mark(steps: &[Step]) -> (usize, usize) {
 
 /// The folds of a submission's lists made beside ([`plan_ahead`]).
 pub(super) struct Plan {
-    /// The lists, by address.
+    /// The lists, by address (empty when no background jobs were spawned).
     lists: Vec<usize>,
-    folds: std::sync::Arc<Vec<std::sync::Mutex<Option<(ListFront, (usize, usize))>>>>,
+    /// Number of runs seen at [`Plan::start`] (for `PLANNED[2]` diagnostics).
+    run_count: usize,
+    folds: Option<std::sync::Arc<Vec<std::sync::Mutex<Option<(ListFront, (usize, usize))>>>>>,
     /// The jobs: waited for before the lists may go (on drop at the latest).
     spawned: Option<crate::shadow::Spawned>,
 }
@@ -433,26 +478,38 @@ impl Plan {
     /// incremental [`FrontAcc`] is clean are taken directly in [`Plan::take`]
     /// without waking worker threads.
     pub(super) fn start(runs: &[&HostList]) -> Plan {
+        let mut dirty_total = 0usize;
+        for l in runs {
+            let d = l.deferred_read();
+            if d.front.dirty {
+                dirty_total += d.copies.len();
+            }
+        }
+        if dirty_total < WIDE_PLAN_STEPS {
+            return Plan {
+                lists: Vec::new(),
+                run_count: runs.len(),
+                folds: None,
+                spawned: None,
+            };
+        }
         let lists: Vec<usize> = runs.iter().map(|&l| std::ptr::from_ref(l) as usize).collect();
         let folds: std::sync::Arc<Vec<std::sync::Mutex<Option<(ListFront, (usize, usize))>>>> =
             std::sync::Arc::new((0..runs.len()).map(|_| std::sync::Mutex::new(None)).collect());
-        let dirty_lens: Vec<usize> = runs
+        let mut order: Vec<(usize, usize)> = runs
             .iter()
-            .map(|l| {
+            .enumerate()
+            .filter_map(|(n, l)| {
                 let d = l.deferred_read();
-                if d.front.dirty { d.copies.len() } else { 0 }
+                (d.front.dirty && !d.copies.is_empty()).then_some((n, d.copies.len()))
             })
             .collect();
-        if dirty_lens.iter().sum::<usize>() < WIDE_PLAN_STEPS {
-            return Plan { lists, folds, spawned: None };
-        }
         PLANNED[0].fetch_add(1, Ordering::Relaxed);
-        let mut order: Vec<usize> = (0..runs.len()).filter(|&n| dirty_lens[n] > 0).collect();
-        order.sort_by_key(|&n| std::cmp::Reverse(dirty_lens[n]));
+        order.sort_by_key(|&(_, len)| std::cmp::Reverse(len));
         let textures = wide_textures();
         let jobs: Vec<crate::shadow::Job> = order
             .into_iter()
-            .map(|n| {
+            .map(|(n, _)| {
                 let (list, folds) = (lists[n], folds.clone());
                 Box::new(move || {
                     // SAFETY: the list outlives the plan, which waits for its
@@ -470,7 +527,12 @@ impl Plan {
                 }) as crate::shadow::Job
             })
             .collect();
-        Plan { lists, folds, spawned: Some(crate::shadow::wide_spawn(jobs)) }
+        Plan {
+            lists,
+            run_count: runs.len(),
+            folds: Some(folds),
+            spawned: Some(crate::shadow::wide_spawn(jobs)),
+        }
     }
 
     /// The folds of `runs` (those planned, after one more of ours at most),
@@ -487,18 +549,19 @@ impl Plan {
         let mut out = Vec::with_capacity(runs.len());
         for (n, list) in runs.iter().enumerate() {
             let deferred = list.deferred_read();
-            let planned = n
-                .checked_sub(ours)
-                .filter(|&k| self.lists.get(k) == Some(&(std::ptr::from_ref(*list) as usize)))
-                .and_then(|k| self.folds[k].lock().unwrap_or_else(|e| e.into_inner()).take())
-                .filter(|(_, mark)| *mark == steps_mark(&deferred.copies));
+            let planned = self.folds.as_ref().and_then(|folds| {
+                n.checked_sub(ours)
+                    .filter(|&k| self.lists.get(k) == Some(&(std::ptr::from_ref(*list) as usize)))
+                    .and_then(|k| folds[k].lock().unwrap_or_else(|e| e.into_inner()).take())
+                    .filter(|(_, mark)| *mark == steps_mark(&deferred.copies))
+            });
             match planned {
                 Some((fold, _)) => {
                     PLANNED[1].fetch_add(1, Ordering::Relaxed);
                     out.push(fold);
                 }
                 None => {
-                    if self.lists.len() >= 2 && deferred.front.dirty {
+                    if self.run_count >= 2 && deferred.front.dirty {
                         PLANNED[2].fetch_add(1, Ordering::Relaxed);
                     }
                     out.push(deferred.front.to_front(&deferred.copies, textures));
@@ -546,16 +609,19 @@ fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usiz
 /// new part of the submission beginning at each of `parts`: the same spans,
 /// in the same order (`front_tests`).
 fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>, parts: &[usize]) -> Vec<(usize, usize, usize)> {
-    let lists: Vec<&[(usize, usize, usize, bool)]> = lists.collect();
-    // (As many copies as the longest list has, at least.)
-    let room = lists.iter().map(|l| l.len()).max().unwrap_or(0);
-    let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(room, Default::default());
-    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(room);
-    let mut given: Vec<u32> = Vec::with_capacity(room);
-    let mut part = 1;
-    for (n, copies) in lists.into_iter().enumerate() {
-        if parts.contains(&n) {
+    let mut at: ByCopy<usize> = ByCopy::default();
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut given: Vec<u32> = Vec::new();
+    let mut part = 1u32;
+    let mut part_cursor = PartCursor::new(parts);
+    for (n, copies) in lists.enumerate() {
+        if part_cursor.contains_next(n) {
             part += 1;
+        }
+        if spans.is_empty() && !copies.is_empty() {
+            at.reserve(copies.len());
+            spans.reserve(copies.len());
+            given.reserve(copies.len());
         }
         for &(key, from, to, written) in copies {
             let i = *at.entry(key).or_insert_with(|| {
@@ -579,22 +645,65 @@ fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
 
 /// [`join_keys`] of the lists' parts, with their copies.
 pub(super) fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    let most = fronts.iter().map(|f| f.whole.len()).sum();
-    let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::with_capacity_and_hasher(most, Default::default());
+    if fronts.is_empty() {
+        return Vec::new();
+    }
+    let room = fronts.iter().map(|f| f.whole.len()).max().unwrap_or(0);
+    let mut shadows: ByCopy<&std::sync::Arc<crate::shadow::Shadow>> = ByCopy::with_capacity_and_hasher(room, Default::default());
     for front in fronts {
         for (shadow, ..) in &front.whole {
-            shadows.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| shadow.clone());
+            shadows.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert(shadow);
         }
     }
     let spans = join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts);
     let mut out = Vec::with_capacity(spans.len());
-    out.extend(spans.into_iter().filter_map(|(key, from, to)| Some((shadows.remove(&key)?, from, to))));
+    out.extend(spans.into_iter().filter_map(|(key, from, to)| Some(((*shadows.get(&key)?).clone(), from, to))));
     out
 }
 
 #[cfg(test)]
 mod front_tests {
-    use super::{Touch, fold_touches, front_spans, join_keys};
+    use super::{PartCursor, Touch, fold_touches, front_spans, join_keys};
+
+    #[test]
+    fn part_cursor_matches_linear_contains_for_sorted_duplicate_and_unsorted() {
+        let cases: &[&[usize]] = &[
+            &[],
+            &[0],
+            &[5],
+            &[1, 3, 7, 12, 31],
+            &[0, 2, 2, 5, 5, 5, 9],
+            &[7, 2, 9, 2, 0],
+        ];
+        for &parts in cases {
+            let mut cursor = PartCursor::new(parts);
+            for n in 0..40 {
+                assert_eq!(cursor.contains_next(n), parts.contains(&n), "parts={parts:?} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn join_keys_handles_empty_single_duplicates_and_unsorted_parts() {
+        let empty: Vec<Vec<(usize, usize, usize, bool)>> = Vec::new();
+        assert_eq!(join_keys(empty.iter().map(|f| f.as_slice()), &[0, 1]), Vec::new());
+
+        let single = vec![fold_touches(
+            [Touch::Refresh(0x1000, 10, 20), Touch::Write(0x1000), Touch::Refresh(0x1000, 0, 100)].into_iter(),
+        )];
+        assert_eq!(join_keys(single.iter().map(|f| f.as_slice()), &[]), vec![(0x1000, 10, 20)]);
+        assert_eq!(join_keys(single.iter().map(|f| f.as_slice()), &[0]), vec![(0x1000, 10, 20)]);
+
+        // Duplicate and unsorted parts must behave identically to linear `parts.contains(&n)`.
+        let folds = vec![
+            fold_touches([Touch::Refresh(0x1000, 0, 10), Touch::Write(0x1000)].into_iter()),
+            fold_touches([Touch::Refresh(0x1000, 20, 30)].into_iter()),
+            fold_touches([Touch::Refresh(0x1000, 40, 50)].into_iter()),
+        ];
+        let want = vec![(0x1000, 0, 50)];
+        assert_eq!(join_keys(folds.iter().map(|f| f.as_slice()), &[1, 1, 2]), want);
+        assert_eq!(join_keys(folds.iter().map(|f| f.as_slice()), &[2, 1]), want);
+    }
 
     /// Random submissions of lists (refreshes and shaders' writes of a few
     /// copies, new parts now and then): each list folded on its own and the
